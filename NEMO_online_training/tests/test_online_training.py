@@ -1,10 +1,13 @@
 from datetime import timedelta
 
-from NEMO.models import EmailLog, User, UserType
+from NEMO.models import EmailLog, Notification, User, UserType
 from NEMO.tests.test_utilities import NEMOTestCaseMixin
 from django.apps import apps
 from django.contrib.auth.models import Group
+from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
+from django.core.signing import TimestampSigner
+from django.db import transaction
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -24,6 +27,7 @@ from NEMO_online_training.utilities import (
     ONLINE_TRAINING_ACTION_GRANT_PHYSICAL_ACCESS,
     ONLINE_TRAINING_ACTION_QUALIFY_TOOL,
     ONLINE_TRAINING_ACTION_SEND_EMAIL,
+    ONLINE_TRAINING_NOTIFICATION_TYPE,
 )
 from NEMO_online_training.views.online_training import process_training_submission
 
@@ -60,6 +64,128 @@ class OnlineTrainingTest(NEMOTestCaseMixin, TestCase):
 
         self.training = Training.objects.create(
             name="Test Training", completion_time_limit=120, enabled=True, default_due_date_days=30
+        )
+
+    def training_notifications(self, record):
+        return Notification.objects.filter(
+            notification_type=ONLINE_TRAINING_NOTIFICATION_TYPE,
+            content_type=ContentType.objects.get_for_model(TrainingRecord),
+            object_id=record.pk,
+        )
+
+    def test_public_training_completion_removes_notification(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            record = TrainingRecord.objects.create(
+                training=self.training,
+                training_user=self.new_student,
+                start=timezone.now(),
+            )
+        self.assertEqual(self.training_notifications(record).count(), 1)
+
+        unrelated_notification = Notification.objects.create(
+            user=self.student_user,
+            notification_type="unrelated",
+            content_type=ContentType.objects.get_for_model(TrainingRecord),
+            object_id=record.pk,
+            expiration=timezone.now() + timedelta(days=30),
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse("public_online_training_complete_user_training"),
+                {"completion_token": TimestampSigner().sign(str(record.pk))},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        record.refresh_from_db()
+        self.assertIsNotNone(record.end)
+        self.assertFalse(self.training_notifications(record).exists())
+        self.assertTrue(Notification.objects.filter(pk=unrelated_notification.pk).exists())
+
+    def test_failed_attempt_keeps_notification_until_attempts_are_exhausted(self):
+        self.training.answer_key = {"question": "correct"}
+        self.training.passing_score_percentage = 100
+        self.training.max_attempts = 2
+        self.training.save()
+        with self.captureOnCommitCallbacks(execute=True):
+            record = TrainingRecord.objects.create(
+                training=self.training,
+                training_user=self.new_student,
+                start=timezone.now(),
+            )
+        completion_url = reverse("public_online_training_complete_user_training")
+        completion_data = {
+            "completion_token": TimestampSigner().sign(str(record.pk)),
+            "question": "incorrect",
+        }
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(completion_url, completion_data)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["passed"])
+        record.refresh_from_db()
+        self.assertIsNone(record.end)
+        self.assertEqual(self.training_notifications(record).count(), 1)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(completion_url, completion_data)
+        self.assertEqual(response.status_code, 200)
+        record.refresh_from_db()
+        self.assertEqual(record.status, TrainingRecord.TrainingStatus.FAILED)
+        self.assertIsNotNone(record.end)
+        self.assertFalse(self.training_notifications(record).exists())
+
+    def test_delayed_pending_notification_callback_does_not_restore_completed_notification(self):
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            record = TrainingRecord.objects.create(
+                training=self.training,
+                training_user=self.new_student,
+                start=timezone.now(),
+            )
+        pending_callback = callbacks[-1]
+
+        record.complete({}, passed=True)
+        pending_callback()
+
+        self.assertFalse(self.training_notifications(record).exists())
+
+    def test_deleting_training_record_removes_only_its_notification(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            record = TrainingRecord.objects.create(
+                training=self.training,
+                training_user=self.new_student,
+                start=timezone.now(),
+            )
+            other_record = TrainingRecord.objects.create(
+                training=self.training,
+                training_user=self.new_staff,
+                start=timezone.now(),
+            )
+        self.assertEqual(self.training_notifications(record).count(), 1)
+        self.assertEqual(self.training_notifications(other_record).count(), 1)
+        record_notifications = self.training_notifications(record)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            record.delete()
+
+        self.assertFalse(record_notifications.exists())
+        self.assertEqual(self.training_notifications(other_record).count(), 1)
+
+    def test_training_record_notification_is_not_created_after_rollback(self):
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                TrainingRecord.objects.create(
+                    training=self.training,
+                    training_user=self.new_student,
+                    start=timezone.now(),
+                )
+                raise RuntimeError("rollback test")
+
+        self.assertFalse(TrainingRecord.objects.filter(training_user=self.new_student).exists())
+        self.assertFalse(
+            Notification.objects.filter(
+                notification_type=ONLINE_TRAINING_NOTIFICATION_TYPE,
+                content_type=ContentType.objects.get_for_model(TrainingRecord),
+            ).exists()
         )
 
     def test_plugin_is_installed(self):

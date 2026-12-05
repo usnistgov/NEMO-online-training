@@ -476,42 +476,44 @@ class TrainingRecordRetake(models.Model):
         ordering = ["-cleared_on"]
 
 
-def notification_qs_for_training(training: TrainingRecord):
+def notification_qs_for_training(training_record_id: int):
     ct = ContentType.objects.get_for_model(TrainingRecord)
     return Notification.objects.filter(
-        notification_type=ONLINE_TRAINING_NOTIFICATION_TYPE, content_type=ct, object_id=training.pk
+        notification_type=ONLINE_TRAINING_NOTIFICATION_TYPE, content_type=ct, object_id=training_record_id
     )
+
+
+def update_training_notification(training_record_id: int):
+    with transaction.atomic():
+        training_record = (
+            TrainingRecord.objects.select_for_update()
+            .select_related("training_user")
+            .filter(pk=training_record_id)
+            .first()
+        )
+        notifications = notification_qs_for_training(training_record_id)
+        notifications.delete()
+
+        if training_record and training_record.training_user.nemo_user_id and not training_record.end:
+            Notification.objects.get_or_create(
+                user_id=training_record.training_user.nemo_user_id,
+                notification_type=ONLINE_TRAINING_NOTIFICATION_TYPE,
+                content_type=ContentType.objects.get_for_model(TrainingRecord),
+                object_id=training_record_id,
+                defaults={"expiration": (training_record.due_date or timezone.now()) + timedelta(days=30)},
+            )
 
 
 @receiver(post_save, sender=TrainingRecord)
 def online_training_user_training_notification_on_save(sender, instance: TrainingRecord, created: bool, **kwargs):
-    # always remove any previous notifications
-    def _delete():
-        notification_qs_for_training(instance).delete()
-
-    transaction.on_commit(_delete)
-
-    if instance.training_user.nemo_user and not instance.end:
-        # Create/Recreate a notification when the training is created or updated (except when it's completed).
-        def _update():
-            Notification.objects.get_or_create(
-                user=instance.training_user.nemo_user,
-                notification_type=ONLINE_TRAINING_NOTIFICATION_TYPE,
-                content_type=ContentType.objects.get_for_model(TrainingRecord),
-                object_id=instance.id,
-                defaults={"expiration": (instance.due_date or timezone.now()) + timedelta(days=30)},
-            )
-
-        transaction.on_commit(_update)
-        return
+    training_record_id = instance.pk
+    transaction.on_commit(lambda: update_training_notification(training_record_id))
 
 
 @receiver(pre_delete, sender=TrainingRecord)
 def online_training_user_training_notification_on_delete(sender, instance: TrainingRecord, **kwargs):
-    def _delete():
-        notification_qs_for_training(instance).delete()
-
-    transaction.on_commit(_delete)
+    training_record_id = instance.pk
+    transaction.on_commit(lambda: update_training_notification(training_record_id))
 
 
 @receiver(post_save, sender=User)
