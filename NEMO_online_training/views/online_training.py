@@ -1,5 +1,5 @@
 import json
-import os
+import posixpath
 import urllib.parse
 from datetime import timedelta
 from logging import getLogger
@@ -500,10 +500,11 @@ def serve_training_media_file(request, signed_user_training_id, file_path):
             {"user_training_id": user_training_id},
         )
 
-    if os.path.normpath(os.path.join(settings.MEDIA_ROOT, file_path)).startswith(MEDIA_PROTECTED):
+    normalized_path = posixpath.normpath(file_path.replace("\\", "/")).lstrip("/") if file_path else ""
+    if normalized_path.split("/", 1)[0] == MEDIA_PROTECTED:
         return HttpResponseForbidden()
 
-    return serve(request, file_path, document_root=settings.MEDIA_ROOT)
+    return serve(request, normalized_path, document_root=settings.MEDIA_ROOT)
 
 
 def check_training_validity(online_user_training: TrainingRecord) -> Optional[Promise | str]:
